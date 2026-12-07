@@ -130,7 +130,7 @@ Exit codes: 0 for results, 1 for no results, 2 for errors. Empty piped input ret
 
 Each search checks file content. Changes to files, ignore rules, or models invalidate the index.
 Source is checked again before results are returned. Freeze files when you need repeatable measurements.
-Warm search still checks files and scans stored vectors. Changed source rebuilds the scope's index.
+Warm search still checks files and scans stored vectors. When source changes, the scope's index is updated: files whose path and content are unchanged keep their stored chunks and vectors, and only new or changed files are chunked and embedded. Results match a full rebuild. `--refresh-cache` always rebuilds everything.
 Piped ranking does not use the index.
 
 The index cache has limits of 256 MiB and 128 entries. Cleanup removes the least recently used entries and entries unused for 30 days.

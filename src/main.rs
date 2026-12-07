@@ -179,12 +179,16 @@ fn filename(bytes: &[u8]) -> PathBuf {
     }
 }
 
-fn source_files(path: &Path) -> Result<(&Path, Vec<PathBuf>)> {
-    let root = if path.is_dir() {
+fn source_root(path: &Path) -> &Path {
+    if path.is_dir() {
         path
     } else {
         path.parent().unwrap()
-    };
+    }
+}
+
+fn source_files(path: &Path) -> Result<(&Path, Vec<PathBuf>)> {
+    let root = source_root(path);
     let mut command = Command::new("rg");
     command.args(["--no-config", "--files", "-0"]);
     let target = if path.is_dir() {
@@ -217,6 +221,15 @@ fn source_files(path: &Path) -> Result<(&Path, Vec<PathBuf>)> {
 
 fn candidates(path: &Path, expected: Option<&HashMap<PathBuf, [u8; 32]>>) -> Result<Vec<Chunk>> {
     let (root, files) = source_files(path)?;
+    chunk_files(root, &files, expected)
+}
+
+/// Chunks `files` (as listed by `source_files`) in order.
+fn chunk_files(
+    root: &Path,
+    files: &[PathBuf],
+    expected: Option<&HashMap<PathBuf, [u8; 32]>>,
+) -> Result<Vec<Chunk>> {
     let chunks: Result<Vec<Vec<Chunk>>> = files
         .par_iter()
         .map(|name| {
@@ -253,11 +266,16 @@ fn candidates(path: &Path, expected: Option<&HashMap<PathBuf, [u8; 32]>>) -> Res
     Ok(chunks?.into_iter().flatten().collect())
 }
 
-fn make_chunk(path: String, start: usize, end: usize, content: String) -> Chunk {
+fn term_counts(path: &str, content: &str) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
-    for word in words(&content).into_iter().chain(words(&path)) {
+    for word in words(content).into_iter().chain(words(path)) {
         *counts.entry(word).or_insert(0) += 1;
     }
+    counts
+}
+
+fn make_chunk(path: String, start: usize, end: usize, content: String) -> Chunk {
+    let counts = term_counts(&path, &content);
     Chunk {
         path,
         start,

@@ -1,19 +1,28 @@
 //! Query-independent chunks, postings and vectors, published atomically.
 use crate::cache::{Cache, IndexCache};
 use crate::{
-    Args, CODE, Chunk, ModelChoice, Result, TEXT, candidates, embed, identifier_pattern, rank,
-    source_files,
+    Args, CODE, Chunk, ModelChoice, Result, TEXT, candidates, chunk_files, embed,
+    identifier_pattern, rank, source_files, source_root, term_counts,
 };
 use memmap2::Mmap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+/// Every embedding the index makes goes through here, so tests can observe (and replace) it.
+fn embed_texts(texts: Vec<String>, model: &crate::Model, assets: &Cache) -> Result<Vec<Vec<f32>>> {
+    #[cfg(test)]
+    if let Some(vectors) = tests::fake_embed(&texts) {
+        return Ok(vectors);
+    }
+    embed(texts, model, assets)
+}
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Stamp {
@@ -98,7 +107,14 @@ struct Index {
     start: usize,
 }
 impl Index {
-    fn open(file: &Path, stamps: &[Stamp], choice: ModelChoice, max_bytes: u64) -> Result<Self> {
+    /// Opens a valid index of the right format and model. With `stamps`, also requires that it
+    /// describes exactly those files; without, any manifest is accepted (to reuse its chunks).
+    fn open(
+        file: &Path,
+        stamps: Option<&[Stamp]>,
+        choice: ModelChoice,
+        max_bytes: u64,
+    ) -> Result<Self> {
         if !std::fs::symlink_metadata(file)?.is_file() {
             return Err("not a regular index file".into());
         }
@@ -116,7 +132,7 @@ impl Index {
             .ok_or("index overflow")?;
         let header: Header = serde_json::from_slice(map.get(16..start).ok_or("truncated index")?)?;
         if header.version != 4
-            || header.manifest != stamps
+            || stamps.is_some_and(|stamps| header.manifest != stamps)
             || (choice == ModelChoice::Code && header.revision != CODE.revision)
             || (choice == ModelChoice::Text && header.revision != TEXT.revision)
             || ![CODE.revision, TEXT.revision].contains(&header.revision.as_str())
@@ -154,6 +170,22 @@ impl Index {
     }
     fn data(&self) -> &[u8] {
         &self.map[self.start..self.map.len() - 4]
+    }
+    /// The stored embedding of chunk `i` (validated by `open`).
+    fn vector(&self, i: usize) -> &[u8] {
+        &self.data()[self.header.vectors + i * 256 * 4..][..256 * 4]
+    }
+    /// Stored chunks, parsed, with their term counts restored.
+    fn stored_chunks(&self) -> Result<Vec<Chunk>> {
+        (0..self.header.count)
+            .into_par_iter()
+            .map(|i| {
+                let mut chunk: Chunk =
+                    serde_json::from_slice(record(self.data(), self.header.chunks, i)?)?;
+                chunk.counts = term_counts(&chunk.path, &chunk.content);
+                Ok(chunk)
+            })
+            .collect()
     }
     fn lexical(&self, terms: &[String]) -> Result<Vec<f64>> {
         let h = &self.header;
@@ -202,7 +234,7 @@ impl Index {
         } else {
             &TEXT
         };
-        let query = embed(vec![args.query.clone()], model, assets)?.remove(0);
+        let query = embed_texts(vec![args.query.clone()], model, assets)?.remove(0);
         let lexical = self.lexical(terms)?;
         let vectors = &self.data()[self.header.vectors..][..self.header.count * 256 * 4];
         let similarities: Vec<f64> = vectors
@@ -250,6 +282,87 @@ impl Index {
     }
 }
 
+/// Removes later duplicates of a (path, start, end) chunk, keeping `origin` aligned.
+fn dedupe(chunks: &mut Vec<Chunk>, origin: &mut Vec<Option<usize>>) {
+    let mut seen = HashSet::new();
+    let mut keep = chunks
+        .iter()
+        .map(|c| seen.insert((c.path.clone(), c.start, c.end)));
+    origin.retain(|_| keep.next().unwrap_or(false));
+    let mut seen = HashSet::new();
+    chunks.retain(|c| seen.insert((c.path.clone(), c.start, c.end)));
+}
+
+/// The chunks `candidates` would produce for `stamps`, taking those of files whose path and
+/// digest match `previous` from it instead of re-reading them, in the same order.
+/// Returns the chunks and, for reused ones, their position in `previous`; `None` when nothing
+/// can be reused.
+#[allow(clippy::type_complexity)]
+fn carry(
+    previous: &Index,
+    path: &Path,
+    stamps: &[Stamp],
+    expected: &HashMap<PathBuf, [u8; 32]>,
+) -> Result<Option<(Vec<Chunk>, Vec<Option<usize>>)>> {
+    let old: HashMap<&Path, &[u8; 32]> = previous
+        .header
+        .manifest
+        .iter()
+        .map(|stamp| (stamp.path.as_path(), &stamp.digest))
+        .collect();
+    let unchanged: Vec<bool> = stamps
+        .iter()
+        .map(|stamp| old.get(stamp.path.as_path()) == Some(&&stamp.digest))
+        .collect();
+    // Chunks record the path as `candidates` writes it; two files sharing one would be
+    // ambiguous (and deduplicated by a full build), so leave those corpora to a full build.
+    let name = |path: &Path| {
+        path.strip_prefix(".")
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let names: Vec<String> = stamps.iter().map(|stamp| name(&stamp.path)).collect();
+    if !unchanged.contains(&true) || names.iter().collect::<HashSet<_>>().len() != names.len() {
+        return Ok(None);
+    }
+    let changed: Vec<PathBuf> = stamps
+        .iter()
+        .zip(&unchanged)
+        .filter(|(_, unchanged)| !**unchanged)
+        .map(|(stamp, _)| stamp.path.clone())
+        .collect();
+    let mut stored: Vec<Option<Chunk>> = previous.stored_chunks()?.into_iter().map(Some).collect();
+    let mut rows: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, chunk) in stored.iter().enumerate() {
+        if let Some(chunk) = chunk {
+            rows.entry(chunk.path.clone()).or_default().push(i);
+        }
+    }
+    // New and changed files are chunked in manifest order, so they interleave with the rest.
+    let mut fresh = chunk_files(source_root(path), &changed, Some(expected))?
+        .into_iter()
+        .peekable();
+    let (mut chunks, mut origin) = (Vec::new(), Vec::new());
+    for (name, unchanged) in names.iter().zip(&unchanged) {
+        if *unchanged {
+            for &i in rows.get(name).map(Vec::as_slice).unwrap_or_default() {
+                chunks.push(stored[i].take().ok_or("duplicate stored chunk")?);
+                origin.push(Some(i));
+            }
+        } else {
+            while let Some(chunk) = fresh.next_if(|chunk| &chunk.path == name) {
+                chunks.push(chunk);
+                origin.push(None);
+            }
+        }
+    }
+    if fresh.next().is_some() {
+        return Err("index chunks out of order".into());
+    }
+    Ok(Some((chunks, origin)))
+}
+
 fn build(
     args: &Args,
     path: &Path,
@@ -257,14 +370,27 @@ fn build(
     file: &Path,
     assets: &Cache,
     cache: &IndexCache,
+    previous: Option<&Index>,
 ) -> Result<Option<Index>> {
-    let expected = stamps
+    let expected: HashMap<PathBuf, [u8; 32]> = stamps
         .iter()
         .map(|stamp| (stamp.path.clone(), stamp.digest))
         .collect();
-    let mut chunks = candidates(path, Some(&expected))?;
-    let mut seen = HashSet::new();
-    chunks.retain(|c| seen.insert((c.path.clone(), c.start, c.end)));
+    // Chunks of files whose path and content are unchanged come from the previous index (with
+    // their stored vectors); `origin[i]` is that chunk's position there, `None` for new ones.
+    let (mut chunks, mut origin) = match previous
+        .map(|previous| carry(previous, path, &stamps, &expected))
+        .transpose()?
+        .flatten()
+    {
+        Some(carried) => carried,
+        None => {
+            let chunks = candidates(path, Some(&expected))?;
+            let origin = vec![None; chunks.len()];
+            (chunks, origin)
+        }
+    };
+    dedupe(&mut chunks, &mut origin);
     if chunks.iter().fold(0u64, |n, c| {
         n.saturating_add(c.content.len() as u64)
             .saturating_add(256 * 4)
@@ -278,22 +404,37 @@ fn build(
     } else {
         &CODE
     };
-    let vectors = if chunks.is_empty() {
+    let previous = previous.filter(|previous| previous.header.revision == model.revision);
+    if previous.is_none() && origin.iter().any(Option::is_some) {
+        // Stored vectors came from another model: start over with every file.
+        chunks = candidates(path, Some(&expected))?;
+        origin = vec![None; chunks.len()];
+        dedupe(&mut chunks, &mut origin);
+    }
+    let mut vectors = if origin.iter().all(Option::is_some) {
         Vec::new()
     } else {
-        embed(
+        embed_texts(
             chunks
                 .iter()
-                .map(|c| format!("{}\n{}", c.path, c.content))
+                .zip(&origin)
+                .filter(|(_, origin)| origin.is_none())
+                .map(|(c, _)| format!("{}\n{}", c.path, c.content))
                 .collect(),
             model,
             assets,
         )?
-    };
+    }
+    .into_iter();
     let mut data = Vec::new();
-    for row in vectors {
-        for value in row {
-            data.extend_from_slice(&value.to_le_bytes());
+    for origin in &origin {
+        match (origin, previous) {
+            (Some(i), Some(previous)) => data.extend_from_slice(previous.vector(*i)),
+            _ => {
+                for value in vectors.next().ok_or("missing embedding")? {
+                    data.extend_from_slice(&value.to_le_bytes());
+                }
+            }
         }
     }
     let mut postings: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
@@ -362,7 +503,7 @@ fn build(
     temporary.persist(file)?;
     Ok(Some(Index::open(
         file,
-        &header.manifest,
+        Some(&header.manifest),
         args.model,
         cache.max_bytes,
     )?))
@@ -387,7 +528,7 @@ pub fn search(
         .collect();
     let file = cache.directory.join(format!("index-{name}.bin"));
     let stamps = manifest(path)?;
-    let index = {
+    let loaded = {
         let _lock = match cache.maintain(None) {
             Ok(lock) => lock,
             Err(error) => {
@@ -398,8 +539,14 @@ pub fn search(
         if args.refresh_cache {
             None
         } else {
-            Index::open(&file, &stamps, args.model, cache.max_bytes).ok()
+            Index::open(&file, None, args.model, cache.max_bytes).ok()
         }
+    };
+    // A valid index of other file contents is not searched, but its chunks and vectors for the
+    // files that did not change are reused by `build`.
+    let (index, previous) = match loaded {
+        Some(index) if index.header.manifest == stamps => (Some(index), None),
+        other => (None, other),
     };
     if stamps.is_empty() {
         return Ok(Some(Vec::new()));
@@ -414,7 +561,7 @@ pub fn search(
             return Ok((manifest(path)? == stamps).then_some(results));
         }
     }
-    match build(args, path, stamps, &file, assets, &cache) {
+    match build(args, path, stamps, &file, assets, &cache, previous.as_ref()) {
         Ok(Some(index)) => {
             if index.header.count == 0 {
                 return Ok(Some(Vec::new()));
@@ -427,5 +574,289 @@ pub fn search(
             eprintln!("sgrep: could not save search index: {error}");
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Texts handed to the embedder on this thread; `None` means use the real model.
+        static EMBEDDED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    /// Deterministic stand-in for the static embedding model: a normalised sum of one
+    /// pseudo-random 256-wide vector per word, so equal text gives equal vectors and shared
+    /// words give similar ones. Records every text it is asked to embed.
+    pub(super) fn fake_embed(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+        EMBEDDED.with(|log| {
+            let mut log = log.borrow_mut();
+            let log = log.as_mut()?;
+            log.extend(texts.iter().cloned());
+            Some(
+                texts
+                    .iter()
+                    .map(|text| {
+                        let mut vector = vec![0f32; 256];
+                        for word in crate::words(text) {
+                            let mut state = word.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                                (h ^ b as u64).wrapping_mul(0x100000001b3)
+                            });
+                            for x in vector.iter_mut() {
+                                state ^= state << 13;
+                                state ^= state >> 7;
+                                state ^= state << 17;
+                                *x += (state % 2001) as f32 / 1000.0 - 1.0;
+                            }
+                        }
+                        let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt() + 1e-32;
+                        vector.iter().map(|x| x / norm).collect()
+                    })
+                    .collect(),
+            )
+        })
+    }
+
+    /// One CLI-equivalent search; returns the results and the chunk texts that were embedded
+    /// (the query itself is excluded).
+    fn run(cache: &Path, root: &Path, query: &str, refresh: bool) -> (Vec<Chunk>, Vec<String>) {
+        EMBEDDED.with(|log| *log.borrow_mut() = Some(Vec::new()));
+        let cache_dir = cache.to_str().unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut argv = vec![
+            "sgrep",
+            "--cache-dir",
+            cache_dir,
+            "--json",
+            "--explain",
+            "-n",
+            "50",
+        ];
+        if refresh {
+            argv.push("--refresh-cache");
+        }
+        argv.push(query);
+        argv.push(root.to_str().unwrap());
+        let args = Args::parse_from(argv);
+        let mut terms = crate::words(query);
+        terms.sort();
+        terms.dedup();
+        let assets = Cache::new(None, false).unwrap();
+        let results = search(&args, &root, &terms, &assets)
+            .unwrap()
+            .expect("index should be used");
+        let embedded = EMBEDDED.with(|log| log.borrow_mut().take().unwrap());
+        (
+            results,
+            embedded.into_iter().filter(|text| text != query).collect(),
+        )
+    }
+
+    fn paragraph(topic: &str, n: usize) -> String {
+        (0..n)
+            .map(|i| {
+                format!(
+                    "Section {i} about {topic}. The {topic} procedure number {i} describes how operators handle {topic} \
+                     incidents, who is paged, and which dashboards to read first. "
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Eight prose files; `big.md` splits into several chunks.
+    fn corpus() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, topic, n) in [
+            ("alpha.md", "billing", 3),
+            ("beta.md", "deployment", 3),
+            ("gamma.md", "databases", 3),
+            ("delta.md", "shipping", 3),
+            ("epsilon.md", "monitoring", 3),
+            ("zeta.md", "onboarding", 3),
+            ("eta.txt", "security", 3),
+            ("big.md", "rollback", 40),
+        ] {
+            std::fs::write(dir.path().join(name), paragraph(topic, n)).unwrap();
+        }
+        dir
+    }
+
+    fn assert_same(a: &[Chunk], b: &[Chunk]) {
+        assert!(!a.is_empty());
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert_eq!(
+                (&x.path, x.start, x.end, &x.content),
+                (&y.path, y.start, y.end, &y.content)
+            );
+            let (sx, sy) = (x.scores.as_ref().unwrap(), y.scores.as_ref().unwrap());
+            for (u, v) in [
+                (sx.bm25, sy.bm25),
+                (sx.semantic, sy.semantic),
+                (sx.bm25_relative, sy.bm25_relative),
+                (sx.semantic_relative, sy.semantic_relative),
+                (sx.fused, sy.fused),
+            ] {
+                assert!(
+                    (u - v).abs() < 1e-9,
+                    "score drift {u} vs {v} for {}:{}",
+                    x.path,
+                    x.start
+                );
+            }
+            assert_eq!(sx.exact_identifier, sy.exact_identifier);
+        }
+    }
+
+    /// Full rebuild of the current state in an empty cache: the reference answer.
+    fn reference(root: &Path, query: &str) -> (Vec<Chunk>, Vec<String>) {
+        let cache = tempfile::tempdir().unwrap();
+        run(cache.path(), root, query, false)
+    }
+
+    #[test]
+    fn unchanged_corpus_embeds_nothing() {
+        let (root, cache) = (corpus(), tempfile::tempdir().unwrap());
+        let (first, cold) = run(cache.path(), root.path(), "rollback procedure", false);
+        assert!(cold.len() > 8);
+        let (second, warm) = run(cache.path(), root.path(), "rollback procedure", false);
+        assert!(warm.is_empty());
+        assert_same(&first, &second);
+    }
+
+    #[test]
+    fn changed_file_is_the_only_one_embedded_and_results_match_a_full_rebuild() {
+        let (root, cache) = (corpus(), tempfile::tempdir().unwrap());
+        let query = "zebrafish migration";
+        let (_, cold) = run(cache.path(), root.path(), query, false);
+        std::fs::write(
+            root.path().join("beta.md"),
+            format!(
+                "{}\nZebrafish migration notes live here.\n",
+                paragraph("deployment", 3)
+            ),
+        )
+        .unwrap();
+        let (incremental, embedded) = run(cache.path(), root.path(), query, false);
+        assert!(!embedded.is_empty());
+        assert!(embedded.len() < cold.len());
+        assert!(
+            embedded.iter().all(|text| text.starts_with("beta.md\n")),
+            "{embedded:?}"
+        );
+        assert_eq!(incremental[0].path, "beta.md");
+        let (full, all) = reference(root.path(), query);
+        assert_eq!(all.len(), cold.len());
+        assert_same(&incremental, &full);
+        // The merged index is itself current: the next search embeds nothing.
+        let (again, none) = run(cache.path(), root.path(), query, false);
+        assert!(none.is_empty());
+        assert_same(&again, &full);
+    }
+
+    #[test]
+    fn a_file_that_shrinks_or_grows_keeps_every_other_file_intact() {
+        let (root, cache) = (corpus(), tempfile::tempdir().unwrap());
+        run(cache.path(), root.path(), "rollback", false);
+        std::fs::write(root.path().join("big.md"), paragraph("rollback", 2)).unwrap();
+        std::fs::write(root.path().join("alpha.md"), paragraph("billing", 60)).unwrap();
+        let (incremental, embedded) = run(cache.path(), root.path(), "rollback billing", false);
+        assert!(
+            embedded
+                .iter()
+                .all(|t| t.starts_with("big.md\n") || t.starts_with("alpha.md\n"))
+        );
+        let (full, _) = reference(root.path(), "rollback billing");
+        assert_same(&incremental, &full);
+    }
+
+    #[test]
+    fn a_removed_file_disappears() {
+        let (root, cache) = (corpus(), tempfile::tempdir().unwrap());
+        let query = "shipping incidents";
+        let (before, _) = run(cache.path(), root.path(), query, false);
+        assert!(before.iter().any(|c| c.path == "delta.md"));
+        std::fs::remove_file(root.path().join("delta.md")).unwrap();
+        let (incremental, embedded) = run(cache.path(), root.path(), query, false);
+        assert!(embedded.is_empty(), "nothing needs embedding: {embedded:?}");
+        assert!(incremental.iter().all(|c| c.path != "delta.md"));
+        let (full, _) = reference(root.path(), query);
+        assert_same(&incremental, &full);
+    }
+
+    #[test]
+    fn an_added_file_appears() {
+        let (root, cache) = (corpus(), tempfile::tempdir().unwrap());
+        let query = "kubernetes autoscaling";
+        run(cache.path(), root.path(), query, false);
+        std::fs::write(
+            root.path().join("aaa-new.md"),
+            "Kubernetes autoscaling is configured per cluster.\n",
+        )
+        .unwrap();
+        let (incremental, embedded) = run(cache.path(), root.path(), query, false);
+        assert!(!embedded.is_empty());
+        assert!(
+            embedded.iter().all(|text| text.starts_with("aaa-new.md\n")),
+            "{embedded:?}"
+        );
+        assert_eq!(incremental[0].path, "aaa-new.md");
+        let (full, _) = reference(root.path(), query);
+        assert_same(&incremental, &full);
+    }
+
+    #[test]
+    fn refresh_cache_still_rebuilds_everything() {
+        let (root, cache) = (corpus(), tempfile::tempdir().unwrap());
+        let (_, cold) = run(cache.path(), root.path(), "rollback", false);
+        let (refreshed, again) = run(cache.path(), root.path(), "rollback", true);
+        assert_eq!(again.len(), cold.len());
+        let (plain, _) = reference(root.path(), "rollback");
+        assert_same(&refreshed, &plain);
+        // ... also when a single file changed: refresh does not reuse the stale index.
+        std::fs::write(root.path().join("zeta.md"), paragraph("onboarding", 4)).unwrap();
+        let (_, forced) = run(cache.path(), root.path(), "rollback", true);
+        let (_, all) = reference(root.path(), "rollback");
+        assert_eq!(forced.len(), all.len());
+    }
+
+    #[test]
+    fn adding_code_to_a_prose_corpus_switches_model_and_rebuilds_everything() {
+        let (root, cache) = (corpus(), tempfile::tempdir().unwrap());
+        let (_, cold) = run(cache.path(), root.path(), "rollback", false);
+        std::fs::write(
+            root.path().join("run.py"),
+            "def rollback():\n    return 1\n",
+        )
+        .unwrap();
+        let (incremental, embedded) = run(cache.path(), root.path(), "rollback", false);
+        assert_eq!(embedded.len(), cold.len() + 1);
+        let (full, _) = reference(root.path(), "rollback");
+        assert_same(&incremental, &full);
+    }
+
+    #[test]
+    fn a_corrupt_previous_index_falls_back_to_a_full_rebuild() {
+        let (root, cache) = (corpus(), tempfile::tempdir().unwrap());
+        let (_, cold) = run(cache.path(), root.path(), "rollback", false);
+        for entry in std::fs::read_dir(cache.path().join("index")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "bin") {
+                let mut bytes = std::fs::read(&path).unwrap();
+                let at = bytes.len() / 2;
+                bytes[at] ^= 0xff;
+                std::fs::write(&path, bytes).unwrap();
+            }
+        }
+        std::fs::write(root.path().join("zeta.md"), paragraph("onboarding", 4)).unwrap();
+        let (incremental, embedded) = run(cache.path(), root.path(), "rollback", false);
+        let (full, all) = reference(root.path(), "rollback");
+        assert!(all.len() >= cold.len());
+        assert_eq!(embedded.len(), all.len());
+        assert_same(&incremental, &full);
     }
 }
